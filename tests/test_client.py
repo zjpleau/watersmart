@@ -192,13 +192,14 @@ async def test_ebmud_rejects_unexpected_sign_in_form(mock_aiohttp_session, url, 
     mock_aiohttp_session.post.assert_not_awaited()
 
 
-@pytest.mark.parametrize("expired", ["401", "cas", "portal", "form"])
+@pytest.mark.parametrize("expired", ["401", "403", "cas", "portal", "form"])
 async def test_ebmud_renews_expired_session(
     mock_aiohttp_session, fixture_loader, expired
 ):
     cas_form = f"{_EBMUD_CAS}/saml/auth"
     stale = {
         "401": _response(_EBMUD_HOME, status=401),
+        "403": _response(_EBMUD_HOME, status=403),
         "cas": _response(_EBMUD_HOME, status=302, location=cas_form),
         "portal": _response(_EBMUD_HOME, status=302, location=_EBMUD_START),
         "form": _response(_EBMUD_HOME, html=_CAS_FORM),
@@ -265,6 +266,47 @@ async def test_ebmud_bounds_session_renewal(mock_aiohttp_session, fixture_loader
     with pytest.raises(ScrapeError, match="immediately after authentication"):
         await client.async_get_hourly_data()
     assert mock_aiohttp_session.get.await_count == 5
+
+
+async def test_ebmud_forbidden_after_fresh_sign_in(
+    mock_aiohttp_session, fixture_loader
+):
+    dashboard = _response(_EBMUD_HOME, html=fixture_loader.login_success_html)
+    forbidden = _response(_EBMUD_HOME, status=403)
+    forbidden.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        Mock(real_url=URL(_EBMUD_HOME)), (), status=403
+    )
+    mock_aiohttp_session.get.side_effect = [
+        dashboard,
+        _chart(),
+        forbidden,
+        dashboard,
+        forbidden,
+    ]
+    client = WaterSmartClient("ebmud", "fixture", "fixture")
+    assert await client.async_get_hourly_data() == _USAGE
+    with pytest.raises(aiohttp.ClientError, match="HTTP 403"):
+        await client.async_get_hourly_data()
+    assert mock_aiohttp_session.get.await_count == 5
+    assert mock_aiohttp_session.cookie_jar.clear.call_count == 2
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+async def test_ebmud_chart_does_not_retry_backoff(
+    mock_aiohttp_session, fixture_loader, status
+):
+    dashboard = _response(_EBMUD_HOME, html=fixture_loader.login_success_html)
+    response = _response(_EBMUD_HOME, status=status)
+    response.headers["Retry-After"] = "3600"
+    response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+        Mock(real_url=URL(_EBMUD_HOME)), (), status=status
+    )
+    mock_aiohttp_session.get.side_effect = [dashboard, _chart(), response]
+    client = WaterSmartClient("ebmud", "fixture", "fixture")
+    assert await client.async_get_hourly_data() == _USAGE
+    with pytest.raises(aiohttp.ClientError, match=f"HTTP {status}"):
+        await client.async_get_hourly_data()
+    mock_aiohttp_session.cookie_jar.clear.assert_called_once_with()
 
 
 @pytest.mark.parametrize("shape", ["redirect", "html"])

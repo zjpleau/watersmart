@@ -255,14 +255,14 @@ class WaterSmartClient:
     async def _ebmud_hourly_data(self) -> list[UsageRecord]:
         if self._authenticated_at is not None:
             try:
-                series = await self._ebmud_chart()
+                series = await self._ebmud_chart(cached_session=True)
             except ScrapeError:
                 # Try a clean sign-in on the next poll after unexpected portal HTML.
                 self._authenticated_at = None
                 raise
             if series is not None:
                 return series
-            _LOGGER.debug("EBMUD usage session expired, signing in again")
+            _LOGGER.debug("EBMUD usage session rejected, signing in again")
 
         self._authenticated_at = None
         await self._authenticate()
@@ -274,7 +274,9 @@ class WaterSmartClient:
         _LOGGER.debug("EBMUD sign-in completed and usage retrieved")
         return series
 
-    async def _ebmud_chart(self) -> list[UsageRecord] | None:
+    async def _ebmud_chart(
+        self, *, cached_session: bool = False
+    ) -> list[UsageRecord] | None:
         """Return None when the portal requests a new sign-in.
 
         Raises:
@@ -286,6 +288,15 @@ class WaterSmartClient:
             )
             try:
                 if response.status == 401:
+                    return None
+                # EBMUD also returns 403 for a signed-out chart. A denial after
+                # fresh authentication, or an explicit backoff, must still surface.
+                if (
+                    response.status == 403
+                    and cached_session
+                    and "Retry-After" not in response.headers
+                ):
+                    _LOGGER.debug("EBMUD chart returned HTTP 403 for a cached session")
                     return None
                 if response.status in _REDIRECTS:
                     target = _EBMUD_CHART.join(
