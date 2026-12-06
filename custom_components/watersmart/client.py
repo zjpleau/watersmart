@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from asyncio import Lock
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 import datetime as dt
-import functools
 import logging
 import re
-from typing import Any, TypedDict, cast
+from typing import TypedDict, cast
 
 import aiohttp
 from bs4 import BeautifulSoup, PageElement, Tag
@@ -53,7 +52,11 @@ def uses_ebmud_login(hostname: str) -> bool:
 
 @contextmanager
 def _ebmud_errors(stage: str) -> Iterator[None]:
-    """Keep URLs, HTML, and identity-provider parameters out of diagnostics."""
+    """Keep identity-provider URLs out of diagnostics.
+
+    Raises:
+        aiohttp.ClientError: If the portal response or transport fails.
+    """
     try:
         yield
     except aiohttp.ClientResponseError as err:
@@ -63,19 +66,6 @@ def _ebmud_errors(stage: str) -> Iterator[None]:
     else:
         return
     raise aiohttp.ClientError(message) from None
-
-
-def _authenticated[F: Callable[..., Any], ReturnT](func: F) -> F:
-    @functools.wraps(func)
-    async def _pre_authenticate(
-        self: WaterSmartClient,
-        *args,  # noqa: ANN002
-        **kwargs,  # noqa: ANN003
-    ) -> ReturnT:
-        await self._authenticate_if_needed()
-        return cast("ReturnT", await func(self, *args, **kwargs))
-
-    return cast("F", _pre_authenticate)
 
 
 class AuthenticationError(Exception):
@@ -123,7 +113,7 @@ class WaterSmartClient:
         hostname: str,
         username: str,
         password: str,
-        session: aiohttp.ClientSession = None,
+        session: aiohttp.ClientSession | None = None,
     ) -> None:
         """Initialize."""
         self._hostname = hostname
@@ -134,7 +124,6 @@ class WaterSmartClient:
         self._account_number: str | None = None
         self._authenticated_at: dt.datetime | None = None
 
-    @_authenticated
     async def async_get_account_number(self) -> str | None:
         """Authenticate the client.
 
@@ -142,6 +131,12 @@ class WaterSmartClient:
             The account number.
         """
 
+        if uses_ebmud_login(self._hostname):
+            async with self._ebmud_lock:
+                if self._authenticated_at is None:
+                    await self._authenticate_if_needed()
+        else:
+            await self._authenticate_if_needed()
         return self._account_number
 
     async def async_get_hourly_data(self) -> list[UsageRecord]:
@@ -210,7 +205,11 @@ class WaterSmartClient:
             self._account_number = None
             raise InvalidAccountNumberError("invalid account number: " + account_number)
 
-        if ebmud and self._account_number is not None and self._account_number != account_number:
+        if (
+            ebmud
+            and self._account_number is not None
+            and self._account_number != account_number
+        ):
             msg = "EBMUD returned a different water account after sign-in"
             raise ScrapeError(msg)
         self._account_number = account_number
@@ -272,10 +271,15 @@ class WaterSmartClient:
             msg = "EBMUD requested sign-in immediately after authentication"
             raise ScrapeError(msg)
         self._authenticated_at = dt.datetime.now(tz=dt.UTC)
+        _LOGGER.debug("EBMUD sign-in completed and usage retrieved")
         return series
 
     async def _ebmud_chart(self) -> list[UsageRecord] | None:
-        """Return None only when the portal explicitly requests a new sign-in."""
+        """Return None when the portal requests a new sign-in.
+
+        Raises:
+            ScrapeError: If the portal returns an unexpected page or payload.
+        """
         with _ebmud_errors("usage"):
             response = await self._session.get(
                 _EBMUD_CHART, headers=_DEFAULT_HEADERS, allow_redirects=False
@@ -284,7 +288,9 @@ class WaterSmartClient:
                 if response.status == 401:
                     return None
                 if response.status in _REDIRECTS:
-                    target = _EBMUD_CHART.join(URL(response.headers.get("Location", "")))
+                    target = _EBMUD_CHART.join(
+                        URL(response.headers.get("Location", ""))
+                    )
                     if target.origin() == _EBMUD_CAS or target.with_query(None) in {
                         _EBMUD_START.with_query(None),
                         _EBMUD_WATERSMART / "index.php/ebmudSaml/auth",
@@ -296,7 +302,9 @@ class WaterSmartClient:
                 response.raise_for_status()
                 if response.content_type == "text/html":
                     page = BeautifulSoup(await response.text(), "html.parser")
-                    if page.select_one('form:has(input[name="username"]):has(input[name="upassword"])'):
+                    if page.select_one(
+                        'form:has(input[name="username"]):has(input[name="upassword"])'
+                    ):
                         return None
                     msg = "Unexpected EBMUD usage page"
                     raise ScrapeError(msg)
@@ -311,22 +319,16 @@ class WaterSmartClient:
 
     async def _login_ebmud(self) -> BeautifulSoup:
         session = self._session
-        response = await session.get(_EBMUD_START, headers=_DEFAULT_HEADERS, allow_redirects=False)
+        response = await session.get(
+            _EBMUD_START, headers=_DEFAULT_HEADERS, allow_redirects=False
+        )
         response = await self._follow_ebmud_redirects(response)
         response.raise_for_status()
         response_url = response.url
         page = BeautifulSoup(await response.text(), "html.parser")
-        if response_url.origin() == _EBMUD_WATERSMART:
-            if page.select_one("#account-navigation"):
-                return page
-            if response_url.with_query(None) == _EBMUD_LANDING:
-                return await self._complete_ebmud_login()
-            msg = "Unexpected EBMUD sign-in form"
-            raise ScrapeError(msg)
-
         # An existing CAS session can return an assertion without a password form.
         form = page.select_one('form:has(input[type="hidden"][name="SAMLResponse"])')
-        if form is None:
+        if response_url.origin() == _EBMUD_CAS and form is None:
             page, response_url = await self._submit_ebmud_credentials(
                 page, response_url
             )
@@ -337,9 +339,16 @@ class WaterSmartClient:
                 'input[type="password"][name="upassword"]'
             ):
                 raise AuthenticationError
+        if response_url.origin() == _EBMUD_WATERSMART:
+            if page.select_one("#account-navigation"):
+                return page
+            if response_url.with_query(None) == _EBMUD_LANDING:
+                return await self._complete_ebmud_login()
+            msg = "Unexpected EBMUD sign-in form"
+            raise ScrapeError(msg)
+
         if (
             form is None
-            or response_url.origin() != _EBMUD_CAS
             or response_url.join(URL(str(form.get("action", "")))) != _EBMUD_CALLBACK
         ):
             msg = "Unexpected EBMUD SAML response"
@@ -347,7 +356,11 @@ class WaterSmartClient:
 
         response = await session.post(
             _EBMUD_CALLBACK,
-            data=_hidden_fields(form),
+            data={
+                name: value
+                for name, value in _hidden_fields(form).items()
+                if name in {"SAMLResponse", "RelayState"}
+            },
             headers={**_DEFAULT_HEADERS, "Origin": str(_EBMUD_CAS)},
             allow_redirects=False,
         )
@@ -416,10 +429,11 @@ class WaterSmartClient:
                 msg = "Unexpected EBMUD sign-in redirect"
                 raise ScrapeError(msg)
             target = response.url.join(URL(location))
-            if target.scheme != "https" or target.origin() not in {
-                _EBMUD_WATERSMART,
-                _EBMUD_CAS,
-            }:
+            if (
+                target.scheme != "https"
+                or target.user is not None
+                or target.origin() not in {_EBMUD_WATERSMART, _EBMUD_CAS}
+            ):
                 msg = "Unexpected EBMUD sign-in redirect"
                 raise ScrapeError(msg)
             response = await self._session.get(

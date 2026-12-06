@@ -8,7 +8,6 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.setup import async_setup_component
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-
 from yarl import URL
 
 from custom_components.watersmart.config_flow import validate_input
@@ -47,8 +46,9 @@ async def test_ebmud_validation_and_entries_own_their_cookies(
     shared.cookie_jar.update_cookies({"scope": "shared"}, response_url=origin)
     sessions = []
     reads = []
+    expired_tokens: set[str] = set()
 
-    async def request(session, method, url, **kwargs):
+    async def request(session, method, url, **_kwargs: object):  # noqa: RUF029
         assert method == "GET"
         if URL(url).path.endswith("/welcome/login"):
             assert not session.cookie_jar.filter_cookies(origin)
@@ -59,10 +59,17 @@ async def test_ebmud_validation_and_entries_own_their_cookies(
             return Mock(
                 status=200,
                 url=origin / "index.php/home/index",
-                text=AsyncMock(return_value=fixture_loader.login_success_html),
+                text=AsyncMock(
+                    return_value=fixture_loader.login_success_html.replace(
+                        "1234567-8900", str(sessions.index(session) + 1)
+                    )
+                ),
             )
         assert URL(url).path.endswith("/Chart/RealTimeChart")
-        reads.append(session.cookie_jar.filter_cookies(origin)["scope"].value)
+        token = session.cookie_jar.filter_cookies(origin)["scope"].value
+        reads.append(token)
+        if token in expired_tokens:
+            return Mock(status=401)
         return Mock(
             status=200,
             content_type="application/json",
@@ -81,7 +88,11 @@ async def test_ebmud_validation_and_entries_own_their_cookies(
         await hass.async_block_till_done()
         entries.append(entry)
     await entries[0].runtime_data.coordinator.async_refresh()
-    assert reads == ["2", "3", "2"]
+    expired_tokens.add("2")
+    await entries[0].runtime_data.coordinator.async_refresh()
+    await entries[1].runtime_data.coordinator.async_refresh()
+    assert all(entry.runtime_data.coordinator.last_update_success for entry in entries)
+    assert reads == ["2", "3", "2", "2", "4", "3"]
     assert len({id(session.cookie_jar) for session in sessions}) == 3
     assert shared.cookie_jar.filter_cookies(origin)["scope"].value == "shared"
 

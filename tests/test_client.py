@@ -1,6 +1,7 @@
 """Test client."""
 
 import asyncio
+import traceback
 from unittest.mock import ANY, AsyncMock, Mock, call
 
 import aiohttp
@@ -38,6 +39,7 @@ _CAS_FORM = """
 _SAML_FORM = f"""
 <form action="{_EBMUD_CALLBACK}" method="post">
     <input type="hidden" name="SAMLResponse" value="test-assertion">
+    <input type="hidden" name="extra" value="ignored">
     <input type="hidden" name="RelayState" value="test-state">
 </form>
 """
@@ -49,7 +51,11 @@ _USAGE: list[UsageRecord] = [
 
 
 def _chart():
-    return Mock(status=200, content_type="application/json", json=AsyncMock(return_value={"data": {"series": _USAGE}}))
+    return Mock(
+        status=200,
+        content_type="application/json",
+        json=AsyncMock(return_value={"data": {"series": _USAGE}}),
+    )
 
 
 def _response(url, *, method="GET", status=200, location=None, html=""):
@@ -187,7 +193,9 @@ async def test_ebmud_rejects_unexpected_sign_in_form(mock_aiohttp_session, url, 
 
 
 @pytest.mark.parametrize("expired", ["401", "cas", "portal", "form"])
-async def test_ebmud_renews_expired_session(mock_aiohttp_session, fixture_loader, expired):
+async def test_ebmud_renews_expired_session(
+    mock_aiohttp_session, fixture_loader, expired
+):
     cas_form = f"{_EBMUD_CAS}/saml/auth"
     stale = {
         "401": _response(_EBMUD_HOME, status=401),
@@ -215,10 +223,43 @@ async def test_ebmud_renews_expired_session(mock_aiohttp_session, fixture_loader
     assert mock_aiohttp_session.post.await_count == 2
 
 
+async def test_ebmud_credential_redirect_to_dashboard(
+    mock_aiohttp_session, fixture_loader
+):
+    mock_aiohttp_session.get.side_effect = [
+        _response(_EBMUD_CAS, html=_CAS_FORM),
+        _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
+    ]
+    mock_aiohttp_session.post.return_value = _response(
+        _EBMUD_CAS_LOGIN, method="POST", status=302, location=_EBMUD_HOME
+    )
+    client = WaterSmartClient("ebmud", "fixture", "fixture")
+    assert await client.async_get_account_number() == "1234567-8900"
+    assert mock_aiohttp_session.post.await_count == 1
+
+
+@pytest.mark.parametrize("status", [307, 308])
+async def test_ebmud_never_replays_password_post(mock_aiohttp_session, status):
+    cas_form = f"{_EBMUD_CAS}/saml/auth"
+    mock_aiohttp_session.get.return_value = _response(cas_form, html=_CAS_FORM)
+    mock_aiohttp_session.post.return_value = _response(
+        _EBMUD_CAS_LOGIN, method="POST", status=status, location=cas_form
+    )
+    with pytest.raises(ScrapeError, match="Unexpected EBMUD sign-in redirect"):
+        await WaterSmartClient("ebmud", "fixture", "fixture").async_get_hourly_data()
+    assert mock_aiohttp_session.post.await_count == 1
+
+
 async def test_ebmud_bounds_session_renewal(mock_aiohttp_session, fixture_loader):
     dashboard = _response(_EBMUD_HOME, html=fixture_loader.login_success_html)
     expired = _response(_EBMUD_HOME, status=401)
-    mock_aiohttp_session.get.side_effect = [dashboard, _chart(), expired, dashboard, expired]
+    mock_aiohttp_session.get.side_effect = [
+        dashboard,
+        _chart(),
+        expired,
+        dashboard,
+        expired,
+    ]
     client = WaterSmartClient("ebmud", "fixture", "fixture")
     assert await client.async_get_hourly_data() == _USAGE
     with pytest.raises(ScrapeError, match="immediately after authentication"):
@@ -228,10 +269,15 @@ async def test_ebmud_bounds_session_renewal(mock_aiohttp_session, fixture_loader
 
 @pytest.mark.parametrize("shape", ["redirect", "html"])
 async def test_ebmud_unrecognized_chart(mock_aiohttp_session, fixture_loader, shape):
-    unexpected = _response(_EBMUD_HOME, status=302, location="/maintenance") if shape == "redirect" else _response(_EBMUD_HOME)
+    unexpected = (
+        _response(_EBMUD_HOME, status=302, location="/maintenance")
+        if shape == "redirect"
+        else _response(_EBMUD_HOME)
+    )
     unexpected.content_type = "text/html"
     mock_aiohttp_session.get.side_effect = [
-        _response(_EBMUD_HOME, html=fixture_loader.login_success_html), unexpected
+        _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
+        unexpected,
     ]
     client = WaterSmartClient("ebmud", "fixture", "fixture")
     with pytest.raises(ScrapeError, match="Unexpected EBMUD usage"):
@@ -249,33 +295,48 @@ async def test_ebmud_http_status_is_safe(mock_aiohttp_session, status):
     with pytest.raises(aiohttp.ClientError, match=f"HTTP {status}") as error:
         await WaterSmartClient("ebmud", "fixture", "fixture").async_get_hourly_data()
     assert "sensitive" not in str(error.value)
-    assert error.value.__suppress_context__
+    assert "sensitive" not in "".join(traceback.format_exception(error.value))
     mock_aiohttp_session.post.assert_not_awaited()
 
 
 async def test_ebmud_transport_error_is_safe(mock_aiohttp_session):
     mock_aiohttp_session.get.side_effect = aiohttp.ClientError("sensitive")
-    with pytest.raises(aiohttp.ClientError, match="Invalid EBMUD sign-in response") as error:
+    with pytest.raises(
+        aiohttp.ClientError, match="Invalid EBMUD sign-in response"
+    ) as error:
         await WaterSmartClient("ebmud", "fixture", "fixture").async_get_hourly_data()
-    assert error.value.__suppress_context__
+    assert "sensitive" not in "".join(traceback.format_exception(error.value))
 
 
 async def test_ebmud_concurrent_polls(mock_aiohttp_session, fixture_loader):
     mock_aiohttp_session.get.side_effect = [
         _response(_EBMUD_LANDING),
         _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
-        _chart(), _chart(),
+        _chart(),
+        _chart(),
     ]
     client = WaterSmartClient("EbMuD", "fixture", "fixture")
-    assert await asyncio.gather(client.async_get_hourly_data(), client.async_get_hourly_data()) == [_USAGE, _USAGE]
+    first, second = await asyncio.gather(
+        client.async_get_hourly_data(), client.async_get_hourly_data()
+    )
+    assert first == second == _USAGE
+    assert await client.async_get_account_number() == "1234567-8900"
     mock_aiohttp_session.cookie_jar.clear.assert_called_once_with()
 
 
-async def test_ebmud_unexpected_warm_chart_recovers_next_poll(mock_aiohttp_session, fixture_loader):
+async def test_ebmud_unexpected_warm_chart_recovers_next_poll(
+    mock_aiohttp_session, fixture_loader
+):
     dashboard = _response(_EBMUD_HOME, html=fixture_loader.login_success_html)
     malformed = _chart()
     malformed.json.return_value = {"data": {"series": None}}
-    mock_aiohttp_session.get.side_effect = [dashboard, _chart(), malformed, dashboard, _chart()]
+    mock_aiohttp_session.get.side_effect = [
+        dashboard,
+        _chart(),
+        malformed,
+        dashboard,
+        _chart(),
+    ]
     client = WaterSmartClient("ebmud", "fixture", "fixture")
     assert await client.async_get_hourly_data() == _USAGE
     with pytest.raises(ScrapeError, match="Unexpected EBMUD usage data"):
@@ -288,7 +349,11 @@ async def test_ebmud_binds_account_after_renewal(mock_aiohttp_session, fixture_l
     first = _response(_EBMUD_HOME, html=html)
     second = _response(_EBMUD_HOME, html=html.replace("1234567-8900", "other-account"))
     mock_aiohttp_session.get.side_effect = [
-        first, _chart(), _response(_EBMUD_HOME, status=401), second, second,
+        first,
+        _chart(),
+        _response(_EBMUD_HOME, status=401),
+        second,
+        second,
     ]
     client = WaterSmartClient("ebmud", "fixture", "fixture")
     assert await client.async_get_hourly_data() == _USAGE
@@ -298,7 +363,9 @@ async def test_ebmud_binds_account_after_renewal(mock_aiohttp_session, fixture_l
 
 
 @pytest.mark.parametrize("stage", ["callback", "landing"])
-async def test_ebmud_requires_watersmart_dashboard_origin(mock_aiohttp_session, fixture_loader, stage):
+async def test_ebmud_requires_watersmart_dashboard_origin(
+    mock_aiohttp_session, fixture_loader, stage
+):
     foreign = _response(_EBMUD_CAS, html=fixture_loader.login_success_html)
     if stage == "callback":
         mock_aiohttp_session.get.return_value = _response(_EBMUD_CAS, html=_SAML_FORM)
@@ -311,11 +378,18 @@ async def test_ebmud_requires_watersmart_dashboard_origin(mock_aiohttp_session, 
 
 @pytest.mark.parametrize(
     ("fixture", "expected"),
-    [("login_error_html", AuthenticationError), ("account_number_unmatchable_html", InvalidAccountNumberError)],
+    [
+        ("login_error_html", AuthenticationError),
+        ("account_number_unmatchable_html", InvalidAccountNumberError),
+    ],
 )
-async def test_ebmud_dashboard_errors_are_safe(mock_aiohttp_session, fixture_loader, fixture, expected):
+async def test_ebmud_dashboard_errors_are_safe(
+    mock_aiohttp_session, fixture_loader, fixture, expected
+):
     mock_aiohttp_session.get.return_value = _response(_EBMUD_CAS, html=_SAML_FORM)
-    mock_aiohttp_session.post.return_value = _response(_EBMUD_HOME, html=getattr(fixture_loader, fixture))
+    mock_aiohttp_session.post.return_value = _response(
+        _EBMUD_HOME, html=getattr(fixture_loader, fixture)
+    )
     with pytest.raises(expected):
         await WaterSmartClient("ebmud", "fixture", "fixture").async_get_account_number()
 
