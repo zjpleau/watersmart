@@ -25,3 +25,84 @@ jobs:
         run: |
           pytest -p no:sugar
           coverage json -q -o - | python3 .github/validate_coverage.py
+
+  installed-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test session renewal with Core 2026.12.0
+        run: |
+          image=ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker pull "$image"
+          docker run --rm -i --network none -v "$PWD:/repo:ro" -w /repo \
+            --entrypoint python "$image" -B - <<'PY'
+          import asyncio
+          from tempfile import TemporaryDirectory
+          from unittest.mock import AsyncMock, Mock, patch
+          import aiohttp
+          from homeassistant.const import __version__
+          from homeassistant.core import HomeAssistant
+          from homeassistant.helpers.aiohttp_client import (
+              async_create_clientsession, async_get_clientsession,
+          )
+          from yarl import URL
+          from custom_components.watersmart.client import WaterSmartClient
+          from custom_components.watersmart.config_flow import validate_input
+
+          async def check(directory):
+              assert __version__ == "2026.12.0"
+              hass = HomeAssistant(directory)
+              origin = URL("https://ebmud.watersmart.com")
+              shared = async_get_clientsession(hass)
+              shared.cookie_jar.update_cookies({"id": "control"}, response_url=origin)
+              private = [
+                  async_create_clientsession(hass, auto_cleanup=False)
+                  for _ in range(2)
+              ]
+              sessions = []
+              reads = []
+              expired = set()
+              async def request(session, method, url, **kwargs):
+                  assert method == "GET" and URL(url).origin() == origin
+                  if URL(url).path.endswith("/welcome/login"):
+                      assert not session.cookie_jar.filter_cookies(origin)
+                      sessions.append(session)
+                      ident = str(sessions.index(session) + 1)
+                      token = str(len(sessions))
+                      session.cookie_jar.update_cookies(
+                          {"id": token}, response_url=origin)
+                      html = ('<div id="account-navigation"><span>'
+                              f'<div>Account Number</div>{ident}</span></div>')
+                      return Mock(status=200, url=origin / "home",
+                                  text=AsyncMock(return_value=html))
+                  assert URL(url).path.endswith("/Chart/RealTimeChart")
+                  token = session.cookie_jar.filter_cookies(origin)["id"].value
+                  reads.append(token)
+                  if token in expired:
+                      return Mock(status=401)
+                  return Mock(status=200, content_type="application/json",
+                              json=AsyncMock(return_value={"data": {"series": []}}))
+              with patch.object(aiohttp.ClientSession, "_request", request):
+                  await validate_input(hass, dict(host="ebmud", username="a",
+                                                  password="test"))
+                  assert sessions[0].closed
+                  a, b = (WaterSmartClient("ebmud", str(i), "test", session=s)
+                          for i, s in enumerate(private))
+                  assert await a.async_get_hourly_data() == []
+                  assert await b.async_get_hourly_data() == []
+                  expired.add("2")
+                  assert await a.async_get_hourly_data() == []
+                  assert await b.async_get_hourly_data() == []
+                  assert reads == ["2", "3", "2", "4", "3"]
+                  cookie = shared.cookie_jar.filter_cookies(origin)["id"]
+                  assert cookie.value == "control"
+              for session in private:
+                  session.detach()
+              await hass.async_stop(force=True)
+              print("Passed Core", __version__, "two-account session renewal")
+
+          with TemporaryDirectory() as directory:
+              asyncio.run(check(directory))
+          PY
