@@ -324,12 +324,16 @@ async def test_ebmud_concurrent_polls(mock_aiohttp_session, fixture_loader):
     mock_aiohttp_session.cookie_jar.clear.assert_called_once_with()
 
 
+@pytest.mark.parametrize("malformed_json", [True, False])
 async def test_ebmud_unexpected_warm_chart_recovers_next_poll(
-    mock_aiohttp_session, fixture_loader
+    mock_aiohttp_session, fixture_loader, malformed_json
 ):
     dashboard = _response(_EBMUD_HOME, html=fixture_loader.login_success_html)
     malformed = _chart()
-    malformed.json.return_value = {"data": {"series": None}}
+    if malformed_json:
+        malformed.json.side_effect = ValueError("private response")
+    else:
+        malformed.json.return_value = {"data": {"series": None}}
     mock_aiohttp_session.get.side_effect = [
         dashboard,
         _chart(),
@@ -339,7 +343,7 @@ async def test_ebmud_unexpected_warm_chart_recovers_next_poll(
     ]
     client = WaterSmartClient("ebmud", "fixture", "fixture")
     assert await client.async_get_hourly_data() == _USAGE
-    with pytest.raises(ScrapeError, match="Unexpected EBMUD usage data"):
+    with pytest.raises(ScrapeError, match="EBMUD usage data"):
         await client.async_get_hourly_data()
     assert await client.async_get_hourly_data() == _USAGE
 
@@ -405,6 +409,17 @@ async def test_ebmud_stops_without_saml_response(mock_aiohttp_session):
         await client.async_get_account_number()
 
     assert mock_aiohttp_session.post.await_count == 1
+
+
+async def test_ebmud_accepts_ten_redirects(mock_aiohttp_session, fixture_loader):
+    redirect = _response(_EBMUD_START, status=302, location=_EBMUD_HOME)
+    mock_aiohttp_session.get.side_effect = [
+        *[redirect] * 10,
+        _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
+    ]
+    client = WaterSmartClient("ebmud", "fixture", "fixture")
+    assert await client.async_get_account_number() == "1234567-8900"
+    assert mock_aiohttp_session.get.await_count == 11
 
 
 async def test_ebmud_stops_on_redirect_loop(mock_aiohttp_session):

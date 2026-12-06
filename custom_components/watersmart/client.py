@@ -308,7 +308,12 @@ class WaterSmartClient:
                         return None
                     msg = "Unexpected EBMUD usage page"
                     raise ScrapeError(msg)
-                match await response.json():
+                try:
+                    payload = await response.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    msg = "Unreadable EBMUD usage data"
+                    raise ScrapeError(msg) from None
+                match payload:
                     case {"data": {"series": list() as records}}:
                         return cast("list[UsageRecord]", records)
                     case _:
@@ -418,11 +423,13 @@ class WaterSmartClient:
     async def _follow_ebmud_redirects(
         self, response: aiohttp.ClientResponse
     ) -> aiohttp.ClientResponse:
-        for _ in range(10):
+        for redirects in range(11):
             if response.status not in _REDIRECTS:
                 return response
             location = response.headers.get("Location")
             response.release()
+            if redirects == 10:
+                break
             if not location or (
                 response.method == "POST" and response.status in {307, 308}
             ):
@@ -439,7 +446,6 @@ class WaterSmartClient:
             response = await self._session.get(
                 target, headers=_DEFAULT_HEADERS, allow_redirects=False
             )
-        response.release()
         msg = "Too many EBMUD sign-in redirects"
         raise ScrapeError(msg)
 

@@ -103,6 +103,12 @@ jobs:
               await hass.async_stop(force=True)
               print("Passed Core", __version__, "two-account session renewal")
 
-          with TemporaryDirectory() as directory:
+          # The container has no network. Every HTTP response is scripted.
+          def offline_resolver(*args):
+              return aiohttp.ThreadedResolver()
+
+          dns_helper = ('homeassistant.helpers.aiohttp_client.'
+                        '_async_get_or_create_resolver')
+          with TemporaryDirectory() as directory, patch(dns_helper, offline_resolver):
               asyncio.run(check(directory))
           PY
