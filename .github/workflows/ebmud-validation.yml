@@ -1,0 +1,27 @@
+name: EBMUD candidate checks
+on:
+  push:
+    branches: [validation/ebmud-session-lifecycle]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.test.txt
+      - name: Repository lint and type checks
+        run: |
+          pre-commit run --all-files --show-diff-on-failure
+      - name: Repository tests and coverage
+        if: success() || failure()
+        run: |
+          pytest -p no:sugar
+          coverage json -q -o - | python3 .github/validate_coverage.py

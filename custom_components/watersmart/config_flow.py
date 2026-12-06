@@ -16,7 +16,7 @@ from homeassistant.helpers.aiohttp_client import (
 )
 import voluptuous as vol
 
-from .client import AuthenticationError, WaterSmartClient
+from .client import AuthenticationError, WaterSmartClient, uses_ebmud_login
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     """
 
     hostname = data[CONF_HOST]
-    ebmud = hostname.lower() == "ebmud"
+    ebmud = uses_ebmud_login(hostname)
     session = (
         async_create_clientsession(hass, auto_cleanup=False)
         if ebmud

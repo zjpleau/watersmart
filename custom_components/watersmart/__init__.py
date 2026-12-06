@@ -9,7 +9,7 @@ from homeassistant.helpers.aiohttp_client import (
 )
 from homeassistant.helpers.typing import ConfigType
 
-from .client import WaterSmartClient
+from .client import WaterSmartClient, uses_ebmud_login
 from .const import DOMAIN
 from .coordinator import WaterSmartUpdateCoordinator
 from .services import async_setup_services
@@ -48,7 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WaterSmartConfigEntry) -
 
     session = (
         async_create_clientsession(hass)
-        if hostname.lower() == "ebmud"
+        if uses_ebmud_login(hostname)
         else async_get_clientsession(hass)
     )
     watersmart = WaterSmartClient(hostname, username, password, session=session)
