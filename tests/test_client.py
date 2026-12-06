@@ -309,18 +309,36 @@ async def test_ebmud_transport_error_is_safe(mock_aiohttp_session):
 
 
 async def test_ebmud_concurrent_polls(mock_aiohttp_session, fixture_loader):
-    mock_aiohttp_session.get.side_effect = [
-        _response(_EBMUD_LANDING),
-        _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
-        _chart(),
-        _chart(),
-    ]
-    client = WaterSmartClient("EbMuD", "fixture", "fixture")
-    first, second = await asyncio.gather(
-        client.async_get_hourly_data(), client.async_get_hourly_data()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    replies = iter(
+        [
+            _response(_EBMUD_LANDING),
+            _response(_EBMUD_HOME, html=fixture_loader.login_success_html),
+            _chart(),
+            _chart(),
+        ]
     )
-    assert first == second == _USAGE
-    assert await client.async_get_account_number() == "1234567-8900"
+
+    async def get(url, **_kwargs: object):
+        reply = next(replies)
+        if str(url) == _EBMUD_START:
+            started.set()
+            await resume.wait()
+        return reply
+
+    mock_aiohttp_session.get.side_effect = get
+    client = WaterSmartClient("EbMuD", "fixture", "fixture")
+    first = asyncio.create_task(client.async_get_hourly_data())
+    await started.wait()
+    second = asyncio.create_task(client.async_get_hourly_data())
+    account = asyncio.create_task(client.async_get_account_number())
+    await asyncio.sleep(0)
+    calls_while_login_pending = mock_aiohttp_session.get.await_count
+    resume.set()
+    assert await first == await second == _USAGE
+    assert await account == "1234567-8900"
+    assert calls_while_login_pending == 1
     mock_aiohttp_session.cookie_jar.clear.assert_called_once_with()
 
 
