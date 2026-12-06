@@ -423,13 +423,14 @@ class WaterSmartClient:
     async def _follow_ebmud_redirects(
         self, response: aiohttp.ClientResponse
     ) -> aiohttp.ClientResponse:
-        for redirects in range(11):
-            if response.status not in _REDIRECTS:
-                return response
+        redirects = 0
+        while response.status in _REDIRECTS:
             location = response.headers.get("Location")
             response.release()
             if redirects == 10:
-                break
+                msg = "Too many EBMUD sign-in redirects"
+                raise ScrapeError(msg)
+            redirects += 1
             if not location or (
                 response.method == "POST" and response.status in {307, 308}
             ):
@@ -446,8 +447,7 @@ class WaterSmartClient:
             response = await self._session.get(
                 target, headers=_DEFAULT_HEADERS, allow_redirects=False
             )
-        msg = "Too many EBMUD sign-in redirects"
-        raise ScrapeError(msg)
+        return response
 
 
 def _hidden_fields(form: Tag) -> dict[str, str]:
