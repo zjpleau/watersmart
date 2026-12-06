@@ -62,8 +62,7 @@ def _ebmud_errors(stage: str) -> Iterator[None]:
         message = f"Invalid EBMUD {stage} response"
     else:
         return
-    # Raise outside the handler so chained tracebacks cannot include the URL.
-    raise aiohttp.ClientError(message)
+    raise aiohttp.ClientError(message) from None
 
 
 def _authenticated[F: Callable[..., Any], ReturnT](func: F) -> F:
@@ -175,7 +174,8 @@ class WaterSmartClient:
         self._authenticated_at = dt.datetime.now(tz=dt.UTC)
 
     async def _authenticate(self) -> None:
-        if uses_ebmud_login(self._hostname):
+        ebmud = uses_ebmud_login(self._hostname)
+        if ebmud:
             # Only enter the interactive login flow with a fresh private jar.
             self._session.cookie_jar.clear()
             with _ebmud_errors("sign-in"):
@@ -187,6 +187,8 @@ class WaterSmartClient:
         errors = [error for error in errors if error]
 
         if len(errors):
+            if ebmud:
+                raise AuthenticationError
             raise AuthenticationError(errors)
 
         account = _assert_node(
@@ -202,9 +204,15 @@ class WaterSmartClient:
         account_number = account_section.text.strip()
 
         if not ACCOUNT_NUMBER_RE.match(account_number):
+            if ebmud:
+                msg = "Invalid EBMUD account number"
+                raise InvalidAccountNumberError(msg)
             self._account_number = None
             raise InvalidAccountNumberError("invalid account number: " + account_number)
 
+        if ebmud and self._account_number is not None and self._account_number != account_number:
+            msg = "EBMUD returned a different water account after sign-in"
+            raise ScrapeError(msg)
         self._account_number = account_number
 
     async def _login_with_password(self) -> BeautifulSoup:
@@ -247,7 +255,12 @@ class WaterSmartClient:
 
     async def _ebmud_hourly_data(self) -> list[UsageRecord]:
         if self._authenticated_at is not None:
-            series = await self._ebmud_chart()
+            try:
+                series = await self._ebmud_chart()
+            except ScrapeError:
+                # Try a clean sign-in on the next poll after unexpected portal HTML.
+                self._authenticated_at = None
+                raise
             if series is not None:
                 return series
             _LOGGER.debug("EBMUD usage session expired, signing in again")
@@ -287,8 +300,12 @@ class WaterSmartClient:
                         return None
                     msg = "Unexpected EBMUD usage page"
                     raise ScrapeError(msg)
-                payload: UsageHistoryPayload = await response.json()
-                return payload["data"]["series"]
+                match await response.json():
+                    case {"data": {"series": list() as records}}:
+                        return cast("list[UsageRecord]", records)
+                    case _:
+                        msg = "Unexpected EBMUD usage data"
+                        raise ScrapeError(msg)
             finally:
                 response.release()
 
@@ -341,6 +358,9 @@ class WaterSmartClient:
         # The landing page completes the WaterSmart session through window.location.
         if response.url.with_query(None) == _EBMUD_LANDING:
             return await self._complete_ebmud_login()
+        if response.url.origin() != _EBMUD_WATERSMART:
+            msg = "Unexpected EBMUD dashboard origin"
+            raise ScrapeError(msg)
         return page
 
     async def _complete_ebmud_login(self) -> BeautifulSoup:
@@ -351,6 +371,9 @@ class WaterSmartClient:
         )
         response = await self._follow_ebmud_redirects(response)
         response.raise_for_status()
+        if response.url.origin() != _EBMUD_WATERSMART:
+            msg = "Unexpected EBMUD dashboard origin"
+            raise ScrapeError(msg)
         return BeautifulSoup(await response.text(), "html.parser")
 
     async def _submit_ebmud_credentials(
