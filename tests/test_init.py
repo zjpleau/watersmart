@@ -38,8 +38,9 @@ async def test_ebmud_entry_sets_up(
     mock_watersmart_client.async_get_hourly_data.assert_awaited()
 
 
+@pytest.mark.parametrize("expired_status", [401, 403])
 async def test_ebmud_validation_and_entries_own_their_cookies(
-    hass: HomeAssistant, mock_sensor_name, fixture_loader, monkeypatch
+    hass: HomeAssistant, mock_sensor_name, fixture_loader, monkeypatch, expired_status
 ):
     origin = URL("https://ebmud.watersmart.com")
     shared = async_get_clientsession(hass)
@@ -69,7 +70,7 @@ async def test_ebmud_validation_and_entries_own_their_cookies(
         token = session.cookie_jar.filter_cookies(origin)["scope"].value
         reads.append(token)
         if token in expired_tokens:
-            return Mock(status=401)
+            return Mock(status=expired_status, headers={})
         return Mock(
             status=200,
             content_type="application/json",
